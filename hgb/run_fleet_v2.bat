@@ -7,11 +7,17 @@ REM  Fixed decisions (2026-10-17): --split-seed 1 (same split as the first
 REM  fleet in logs\Top K 4|6 and the HAN-improve downstream runs; EVERY
 REM  downstream consumer, incl. main_path.py, must use --split-seed 1 too),
 REM  --stage 150 (same budget as the first fleet; the paper uses 200).
-REM  --num_final 10 = paper's V = 2M for M = 4..6; C(10,4) = C(10,6) = 210
+REM  --num_final 10 (the paper's V = 2M holds for M = 5 only); C(10,4) = C(10,6) = 210
 REM  subsets, all scored once (--eval-exhaustive-cap), noise-free weights
 REM  (--eval-no-gumbel), deterministic kernels (--deterministic).
 REM  Seeds 1..30 are RUN seeds: distinct seeds = the stability test;
 REM  same-seed deterministic runs are copies and prove only reproducibility.
+REM
+REM  2026-10-26: train_search.py now defaults to --alpha-edges val (review
+REM  part 2) and --wstep-kfold 4 (review part 3). The logs in logs\Fleet v2
+REM  used --alpha-edges train-half --wstep-kfold 0 --same-type-loops (review
+REM  part 9: P-P / C-C self-loops) and the pre-fix data; add those flags here
+REM  only to reproduce them.
 REM
 REM  Usage:  run_fleet_v2.bat pilot | ns4 | ns6 | pilotB | final4 | final6 | reselect | analyze | all
 REM    FINAL PROTOCOL (2026-10-18 evening):

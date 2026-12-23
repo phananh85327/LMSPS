@@ -1,11 +1,13 @@
 import os
 import json
 import math
+import platform
 import time
 import uuid
 import argparse
 import datetime
 import numpy as np
+import scipy.sparse as sp
 from tqdm import tqdm
 
 import torch
@@ -16,6 +18,7 @@ from torch_sparse import remove_diag, set_diag
 
 from model_search import *
 from utils import *
+from link_data import remove_target_edges, data_provenance
 try:
     from sparse_tools import SparseAdjList
 except ImportError as _e:  # compiled extension (python39 build in ../sparse_tools); unused by link prediction
@@ -38,10 +41,68 @@ def main_link_prediction(args, g, dl, link_split):
     device = 'cuda:{}'.format(args.gpu) if not args.cpu else 'cpu'
 
     # =======
+    # edges for the bi-level (DARTS) update: weights step on lp_train_edges, alpha
+    # step on lp_val_edges. Every training edge is also a message-passing edge, so
+    # its product's U-path features average in the user's own history (review
+    # part 2: PUP moves toward the user's taste on ~100% of training edges, held-out
+    # edges never get this). Alpha must learn on edges the features cannot see --
+    # the role remove_diag plays for upstream's label features:
+    #   val          (default) paper Eq. 5: weights on all train edges, alpha on the
+    #                real val edges, which also pick the final set in project_op_lp,
+    #                as upstream's project_op scores the half that trained alpha
+    #   heldout-half weights on one half of the train edges, alpha on the other,
+    #                which is removed from the message-passing graph
+    #   train-half   alpha on in-graph train edges: fleet v2 behaviour, reproduction only
+    # test_edges never touch the search. Whatever is trained on the found paths (HAN)
+    # MUST use the same split, or the val edges that chose the arch may be its test edges.
+    # =======
+    if args.alpha_edges == 'val':
+        lp_train_edges = link_split['train_edges']
+        lp_val_edges = link_split['val_edges']
+        # alpha negatives must not be another val positive of the same user either
+        alpha_exclude = (link_split['train_adj_src2dst'] + sp.csr_matrix(
+            (np.ones(len(lp_val_edges), dtype=np.float32), (lp_val_edges[:, 0], lp_val_edges[:, 1])),
+            shape=link_split['train_adj_src2dst'].shape)).sign().tocsr()
+    else:
+        rng = np.random.default_rng(args.seed)
+        perm = rng.permutation(link_split['train_edges'].shape[0])
+        half = len(perm) // 2
+        lp_train_edges = link_split['train_edges'][perm[:half]]
+        lp_val_edges = link_split['train_edges'][perm[half:]]
+        alpha_exclude = link_split['train_adj_src2dst']
+    if args.alpha_edges == 'heldout-half':
+        g = remove_target_edges(g, lp_val_edges, args.target_relation)
+        print(f'--alpha-edges heldout-half: {len(lp_val_edges)} alpha edges removed from the message-passing graph')
+
+    # =======
+    # --wstep-kfold K: the alpha step is off in-graph edges now, but the WEIGHT step
+    # still trains on them, so the weights learn to rely on a self-signal held-out
+    # edges never carry, and user paths then look worse on val than they are
+    # (review part 3, F8: PUP alpha rank 19 -> 9, seeds agree more). Each fold of
+    # lp_train_edges gets features propagated without it; an edge reads its fold's.
+    # =======
+    fold_of = None
+    if args.wstep_kfold > 1:
+        # fold stream: independent of the samplers' seed and seed + 1
+        fold_of = np.random.default_rng(args.seed + 7).integers(0, args.wstep_kfold, size=len(lp_train_edges))
+
+    train_sampler = TrainEdgeSampler(lp_train_edges, link_split['train_adj_src2dst'], seed=args.seed, fold_of=fold_of)
+    val_sampler = TrainEdgeSampler(lp_val_edges, alpha_exclude, seed=args.seed + 1)
+
+    # =======
     # neighbor aggregation (item/tgt side only -- searched via meta-paths)
     # =======
     max_length = args.num_hops + 1
     prop_tic = datetime.datetime.now()
+    fold_feats = None
+    if fold_of is not None:
+        # only the candidates the filters below keep, stored like feats
+        def is_candidate(k):
+            return ((not args.tgt_ended_paths or (len(k) >= 2 and k[-1] == tgt_type))
+                    and (not args.dedupe_reversed or k <= k[::-1]))
+        fold_feats = fold_user_path_feats(g, tgt_type, args.num_hops, max_length, lp_train_edges, fold_of,
+                                          args.target_relation, keep=is_candidate,
+                                          dtype=torch.float16 if args.half_feats else None)
     g = hg_propagate_feat_dgl(g, tgt_type, args.num_hops, max_length, echo=True)
 
     feats = {}
@@ -72,6 +133,12 @@ def main_link_prediction(args, g, dl, link_split):
         # train_search_lp / infer_full_embeddings_* upcast to fp32 on the GPU
         feats = {k: v.half() for k, v in feats.items()}
     data_size = {k: v.size(-1) for k, v in feats.items()}
+    fold_stack = {}
+    if fold_feats is not None:
+        fold_stack = {k: torch.stack([ff[k] for ff in fold_feats]) for k in fold_feats[0]}  # [K, num_dst, D]
+        del fold_feats
+        print(f'--wstep-kfold {args.wstep_kfold}: the weight step reads {len(fold_stack)} of {len(feats)} '
+              f'candidates per fold ({np.bincount(fold_of).tolist()} train edges per fold)')
     prop_toc = datetime.datetime.now()
     print(f'Time used for feat prop {prop_toc - prop_tic}')
     gc.collect()
@@ -98,25 +165,6 @@ def main_link_prediction(args, g, dl, link_split):
             src_attr = torch.eye(link_split['num_src'])
         else:
             src_attr = torch.FloatTensor(src_raw_attr)
-
-    # =======
-    # search-internal train/val split of the train_edges for the bi-level (DARTS)
-    # update: weights step on one half, alpha step on the other. NOTE: the paper
-    # (Eq. 5 / App. A.3) updates alpha on the real validation set; we keep the
-    # real val_edges out of the alpha updates and use them ONLY in project_op_lp
-    # below, which scores the `--repeat` sampled path sets by validation BPR to
-    # pick the final arch (paper Eq. 6). test_edges never touch the search.
-    # Consequence: the retrain MUST use the same --split-seed as the search, or
-    # the val edges that chose the arch may be test edges of the retrain split.
-    # =======
-    rng = np.random.default_rng(args.seed)
-    perm = rng.permutation(link_split['train_edges'].shape[0])
-    half = len(perm) // 2
-    lp_train_edges = link_split['train_edges'][perm[:half]]
-    lp_val_edges = link_split['train_edges'][perm[half:]]
-
-    train_sampler = TrainEdgeSampler(lp_train_edges, link_split['train_adj_src2dst'], seed=args.seed)
-    val_sampler = TrainEdgeSampler(lp_val_edges, link_split['train_adj_src2dst'], seed=args.seed + 1)
 
     # =======
     # eval loader over ALL tgt-type (item) nodes, for full embedding inference
@@ -179,7 +227,7 @@ def main_link_prediction(args, g, dl, link_split):
     # it is glued to tqdm's carriage-return line and log parsers miss it)
     for epoch in tqdm(range(args.stage), disable=None):
         gc.collect()
-        torch.cuda.synchronize()
+        if not args.cpu: torch.cuda.synchronize()
 
         # paper App. B.4: lambda = 1 during the warm-up epochs (no shrinking), then
         # linear to 0; tau anneals over the full stage regardless
@@ -197,8 +245,8 @@ def main_link_prediction(args, g, dl, link_split):
         loss_w, loss_a = train_search_lp(model, tower, feats, label_feats, src_attr,
                                           epoch_sampled, meta_path_sampled, label_meta_path_sampled,
                                           optimizer_w, optimizer_a, train_sampler, val_sampler,
-                                          args.batch_size, device)
-        torch.cuda.synchronize()
+                                          args.batch_size, device, fold_stack=fold_stack)
+        if not args.cpu: torch.cuda.synchronize()
         end = time.time()
         train_times.append(end - start)
         print(f'Epoch {epoch}, train bpr {loss_w:.4f}, val bpr {loss_a:.4f}')
@@ -266,6 +314,11 @@ def main_link_prediction(args, g, dl, link_split):
             'tie_delta': args.report_delta,
             'tie_sets': [{'paths': [keys[i] for i in idx], 'gap': gap} for idx, gap in tie_sets],
             'avg_epoch_time_s': sum(train_times) / len(train_times),
+            # what the run used: reselect_fleet.py warns when a fleet mixes data versions
+            'data': data_provenance(os.path.join(args.root, args.dataset), dl, link_split),
+            'env': {'python': platform.python_version(), 'torch': torch.__version__,
+                    'dgl': dgl.__version__, 'numpy': np.__version__,
+                    'device': 'cpu' if args.cpu else torch.cuda.get_device_name(args.gpu)},
         }
         with open(save_path, 'w', encoding='utf-8') as f:
             json.dump(record, f, indent=1)
@@ -704,7 +757,7 @@ def main(args):
 
         for epoch in tqdm(range(args.stage)):
             gc.collect()
-            torch.cuda.synchronize()
+            if not args.cpu: torch.cuda.synchronize()
 
 
             # determain eps for operation selection
@@ -729,7 +782,7 @@ def main(args):
                                                             optimizer_w, optimizer_a, train_loader, val_loader,
                                                               epoch_sampled, meta_path_sampled, label_meta_path_sampled, 
                                                               evaluator, scalar=scalar)
-            torch.cuda.synchronize()
+            if not args.cpu: torch.cuda.synchronize()
             end = time.time()
 
 
@@ -814,7 +867,8 @@ def parse_args(args=None):
     parser.add_argument("--num-neg-eval", type=int, default=99,
                         help="number of sampled negatives per positive edge for val/test ranking")
     parser.add_argument("--split-seed", type=int, default=0,
-                        help="fixed seed for the link-prediction edge split; independent of --seeds so search and final retrain share the same split")
+                        help="fixed seed for the link-prediction edge split; independent of --seeds so the search and every model "
+                             "trained on its paths (HAN, the retrain) share the same split. The fleets use 1")
     parser.add_argument("--tgt-ended-paths", action="store_true",
                         help="restrict search candidates to paths that start AND end at the target type, so every discovered path is usable as a HAN meta-path adjacency")
     parser.add_argument("--dedupe-reversed", action="store_true",
@@ -852,6 +906,21 @@ def parse_args(args=None):
                              "sample gives every path more looks per epoch and compares it against more "
                              "companions in alpha's softmax; the final set still has --ns paths. "
                              "Must be <= --num_final. DEPARTURE from the paper when != --ns")
+    parser.add_argument("--alpha-edges", choices=["val", "heldout-half", "train-half"], default="val",
+                        help="edges the alpha step learns on. val = paper Eq. 5 (weights on all train edges, "
+                             "alpha on the val edges); heldout-half = half the train edges, taken out of the "
+                             "message-passing graph; train-half = in-graph train edges, whose U-path features "
+                             "contain the edge itself (fleet v2 behaviour, for reproduction only)")
+    parser.add_argument("--wstep-kfold", type=int, default=4,
+                        help="the weight step reads each training edge's product features from a graph without "
+                             "that edge's fold (K folds), so no positive sits inside its own features. Costs K "
+                             "extra feature propagations and K copies of the user-path candidates in CPU RAM "
+                             "(~2 GB on the rebuilt AMAZON data at K = 4). 0 = off (fleet v2 behaviour)")
+    parser.add_argument("--same-type-loops", action="store_true",
+                        help="AMAZON: add self-loops to P-P and C-C before propagation, so a P-P or C-C step "
+                             "may stay put ('PPUP' then contains 'PUP'). Fleet v1/v2 behaviour, for "
+                             "reproduction only: meta-path models (HAN, metapath2vec) build paths from the "
+                             "plain relations, so by default the search scores what they will build")
     parser.add_argument("--report-delta", type=float, default=0.010,
                         help="after the sampling evaluation, print and record every scored set whose val "
                              "BPR is within this tolerance of the best (the run's own tie group). Use the "

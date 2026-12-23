@@ -8,6 +8,10 @@ pass the two node-type ids to relate; the dataset-specific wiring (which adjacen
 dict keys to patch before meta-path propagation) lives in train_search.py/main_path.py.
 """
 
+import hashlib
+import json
+import os
+
 import numpy as np
 import scipy.sparse as sp
 import torch
@@ -124,6 +128,39 @@ def build_link_split(dl, src_type, dst_type, seed=0, val_ratio=0.1, test_ratio=0
     }
 
 
+def edges_fingerprint(edges):
+    """Order-free short hash of an edge set [N, 2]. Over the training edges it changes
+    with the data and with the split, so search records can be told apart by it."""
+    e = np.unique(np.asarray(edges, dtype=np.int64).reshape(-1, 2), axis=0)
+    return hashlib.blake2b(e.tobytes(), digest_size=8).hexdigest()
+
+
+def data_provenance(data_dir, dl, link_split):
+    """What a search ran on, for its JSON record: dat_generator.py's meta.json (how the
+    data was built; None for data built before it existed), node counts, the number of
+    target edges and a fingerprint of the training edges."""
+    meta_file = os.path.join(data_dir, 'meta.json')
+    meta = None
+    if os.path.isfile(meta_file):
+        with open(meta_file, encoding='utf-8') as f:
+            meta = json.load(f)
+    return {'dir': data_dir, 'meta': meta,
+            'node_counts': {int(t): int(c) for t, c in dl.nodes['count'].items()},
+            'num_target_edges': int(link_split['full_adj_src2dst'].nnz),
+            'train_edges_hash': edges_fingerprint(link_split['train_edges'])}
+
+
+def remove_target_edges(g, edges, target_relation):
+    """Remove (src, dst) target edges from BOTH directions of the message-passing
+    graph (etypes 'S-D' and 'D-S' for --target-relation "S,D"), so features
+    propagated afterwards cannot see them."""
+    s, d = target_relation.split(',')
+    src, dst = torch.LongTensor(edges[:, 0]), torch.LongTensor(edges[:, 1])  # edge_ids needs int64
+    g.remove_edges(g.edge_ids(src, dst, etype=f'{s}-{d}'), etype=f'{s}-{d}')
+    g.remove_edges(g.edge_ids(dst, src, etype=f'{d}-{s}'), etype=f'{d}-{s}')
+    return g
+
+
 def csr_to_sparse_tensor(csr, transpose=False):
     """Convert a scipy CSR matrix to a torch_sparse.SparseTensor, matching the
     row=dst/col=src convention used by load_dataset's adjs dict."""
@@ -144,11 +181,14 @@ class TrainEdgeSampler:
     positives here would leak the held-out edges into training (the model would
     never be pushed to down-score them -- a signal unavailable in deployment)."""
 
-    def __init__(self, train_edges, exclude_adj_src2dst, seed=0):
+    def __init__(self, train_edges, exclude_adj_src2dst, seed=0, fold_of=None):
         self.train_edges = train_edges
         self.exclude_adj_src2dst = exclude_adj_src2dst
         self.num_dst = exclude_adj_src2dst.shape[1]
         self.rng = np.random.default_rng(seed)
+        # optional fold id per train edge (--wstep-kfold): sample_batch then also
+        # returns each sampled edge's fold, drawing the same random numbers
+        self.fold_of = fold_of
 
     def num_batches(self, batch_size):
         return (self.train_edges.shape[0] - 1) // batch_size + 1
@@ -168,4 +208,7 @@ class TrainEdgeSampler:
             pending = pending[hits]
             if pending.size:
                 neg_dst[pending] = self.rng.integers(0, self.num_dst, size=pending.size)
+        if self.fold_of is not None:
+            return (torch.LongTensor(src), torch.LongTensor(pos_dst), torch.LongTensor(neg_dst),
+                    torch.LongTensor(self.fold_of[idx]))
         return torch.LongTensor(src), torch.LongTensor(pos_dst), torch.LongTensor(neg_dst)
